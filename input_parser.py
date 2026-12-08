@@ -317,6 +317,69 @@ def _fuzzy_bonus(text: str, targets: Iterable[str]) -> float:
     return max(0.0, (best - 0.70) * 6.0)
 
 
+def _filename_role_hints(name: str) -> set[str]:
+    """Identify source roles from filenames, including common variants and typos.
+
+    The lesson ID and descriptive title may appear anywhere in the filename.
+    Only role-specific words are matched; generic words such as 'writer' or
+    'notes' are not enough to classify an unrelated file.
+    """
+    text = _normalized_name(name)
+    words = text.split()
+    tokens = set(words)
+    compact = "".join(words)
+    roles: set[str] = set()
+
+    if (
+        tokens.intersection({"pt", "ptx"})
+        or "pagetext" in compact
+        or "pagetxt" in compact
+        or "lesson text" in text
+        or ("page" in tokens and bool(tokens.intersection({"text", "txt"})))
+    ):
+        roles.add("pagetext")
+    if (
+        tokens.intersection({"script", "transcript", "transcription", "cc", "caption", "captions"})
+        or "transcript" in compact
+        or "closed caption" in text
+        or "voice over" in text
+        or "voiceover" in tokens
+    ):
+        roles.add("transcript")
+    if (
+        tokens.intersection({"quiz", "quizzes", "questions", "question", "mcq"})
+        or "question bank" in text
+    ):
+        roles.add("quiz")
+
+    # Fuzzy matching is restricted to longer source-role words. This catches
+    # PagText/PgaeText, Transcipt and Quizz without treating arbitrary files
+    # as source material or guessing from two-letter abbreviations.
+    candidates = words + [words[i] + words[i + 1] for i in range(len(words) - 1)]
+    targets = {
+        "pagetext": ("pagetext", "pagetxt"),
+        "transcript": ("transcript", "transcription", "script", "caption"),
+        "quiz": ("questions", "question", "quiz"),
+    }
+    for candidate in candidates:
+        if len(candidate) < 4 or candidate.isdigit():
+            continue
+        for role, names in targets.items():
+            if role in roles:
+                continue
+            for target in names:
+                if abs(len(candidate) - len(target)) > 2:
+                    continue
+                if len(target) < 6 and not candidate.startswith(target[:2]):
+                    continue
+                threshold = 0.82 if len(target) >= 6 else 0.84
+                if SequenceMatcher(None, candidate, target).ratio() >= threshold:
+                    roles.add(role)
+                    break
+
+    return roles
+
+
 def _content_sniff(record: FileRecord) -> dict[str, float]:
     scores = {role: 0.0 for role in ROLE_NAMES}
     if record.extension == ".vtt":
@@ -403,6 +466,12 @@ def score_file_roles(record: FileRecord) -> dict[str, float]:
     scores["transcript"] += _fuzzy_bonus(text, ["transcript", "caption", "script"])
     scores["quiz"] += _fuzzy_bonus(text, ["quiz", "questions"])
 
+    # Strong name evidence beats generic content snippets, while fuzzy
+    # filename variants still receive a usable role score.
+    for role in _filename_role_hints(record.name):
+        if scores[role] < 6.0:
+            scores[role] += 7.0
+
     sniff = _content_sniff(record)
     for role in ROLE_NAMES:
         scores[role] += sniff[role]
@@ -415,13 +484,23 @@ def _choose_role(records: list[FileRecord], role: str, *, required: bool = True)
     warnings: list[str] = []
     errors: list[str] = []
     candidates: list[tuple[float, FileRecord]] = []
+    named_candidates: list[tuple[float, FileRecord]] = []
     for record in records:
-        scores = score_file_roles(record)
-        score = scores[role]
-        # Keep only plausible candidates.
-        if score >= 4.0:
-            candidates.append((score, record))
+        # The pipeline reads PageText and existing quizzes as Word documents.
+        # Ignore stray TXT/VTT files even if their names include those words.
+        if role in {"pagetext", "quiz"} and record.extension != ".docx":
+            continue
+        score = score_file_roles(record)[role]
+        if score < 4.0:
+            continue
+        candidates.append((score, record))
+        if role in _filename_role_hints(record.name):
+            named_candidates.append((score, record))
 
+    # A clear filename takes priority over incidental words in unrelated
+    # supplementary files. Keep the existing ambiguity guard for duplicates.
+    if named_candidates:
+        candidates = named_candidates
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     if not candidates:
         if required:
@@ -455,6 +534,10 @@ def bundle_lessons(records: list[FileRecord]) -> list[LessonBundle]:
 
     bundles: list[LessonBundle] = []
     for lesson_id, lesson_records in sorted(grouped.items(), key=lambda kv: int(kv[0])):
+        # ZIPs may include notes, references and other supported files. Ignore
+        # lesson-ID groups containing no recognizable quiz source at all.
+        if not any(max(score_file_roles(r).values()) >= 4.0 for r in lesson_records):
+            continue
         chapter_key = next((r.chapter_key for r in lesson_records if r.chapter_key), "Uploaded_Chapter")
         bundle = LessonBundle(lesson_id=lesson_id, chapter_key=chapter_key)
         for role in ROLE_NAMES:
@@ -464,12 +547,14 @@ def bundle_lessons(records: list[FileRecord]) -> list[LessonBundle]:
             bundle.errors.extend(errors)
         bundles.append(bundle)
 
-    if unassigned:
-        # These cannot be safely associated with a lesson; expose this as a
-        # synthetic error bundle rather than silently ignoring them.
+    # Ignore unrelated ZIP extras without lesson IDs (e.g. readme/notes).
+    # Keep a visible error for source-labelled files whose lesson ID is missing.
+    missing_id_sources = [r for r in unassigned if _filename_role_hints(r.name)]
+    if missing_id_sources:
         bundle = LessonBundle(lesson_id="UNASSIGNED", chapter_key="Uploaded_Chapter")
         bundle.errors.append(
-            "Files without a detectable lesson ID were found: " + ", ".join(r.name for r in unassigned[:12])
+            "Source files without a detectable lesson ID: "
+            + ", ".join(r.name for r in missing_id_sources[:12])
         )
         bundles.append(bundle)
 
