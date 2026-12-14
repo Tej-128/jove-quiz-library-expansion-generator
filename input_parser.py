@@ -17,7 +17,7 @@ from docx.text.paragraph import Paragraph
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 
-from script_source_filter import extract_script_teaching_docx
+from script_source_filter import clean_unstructured_transcript, extract_script_teaching_docx
 
 ALLOWED_EXTENSIONS = {".docx", ".vtt", ".txt"}
 ROLE_NAMES = ("pagetext", "transcript", "quiz")
@@ -586,29 +586,32 @@ def load_lesson_sources(bundle: LessonBundle) -> tuple[str, str, list[str]]:
 
 
 def load_teaching_sources(bundle: LessonBundle) -> tuple[str, str, list[str], bool]:
-    """Load quiz-eligible sources, keeping legacy transcript files compatible.
+    """Read teaching content from numbered or unnumbered script/transcript files.
 
-    Return (pagetext, transcript, warnings, needs_source_review).
-    Structured Script documents use all teaching paragraphs, numbered or not.
+    Return (pagetext, transcript, warnings, needs_source_review). PageText
+    remains a required input but is not a source for new questions: teaching
+    content must come from the Script/Transcript/CC, not writer metadata.
     """
-    pt_text, transcript_text, warnings = load_lesson_sources(bundle)
+    _pt_text, transcript_text, warnings = load_lesson_sources(bundle)
+
     if bundle.transcript and bundle.transcript.extension == ".docx":
-        script_text, is_structured, error = extract_script_teaching_docx(
+        transcript_text, _is_structured, error = extract_script_teaching_docx(
             bundle.transcript.path
         )
         if error:
-            warnings.append(f"Structured script inspection failed: {error}")
-        elif is_structured:
-            # For structured scripts, teaching paragraphs are authorized regardless
-            # of numbering. PageText must not reintroduce metadata or extra facts.
-            pt_text = ""
-            transcript_text = script_text
-            if not transcript_text.strip():
-                warnings.append(
-                    "SOURCE REVIEW REQUIRED: No readable teaching content "
-                    "found in the Script section. No new questions generated "
-                    "for this lesson; please review its source document."
-                )
-                return pt_text, transcript_text, warnings, True
+            warnings.append(f"Script/Transcript inspection failed: {error}")
+            transcript_text = ""
+    else:
+        # Legacy VTT/TXT transcripts are valid whether or not they are numbered.
+        # Filter common administrative fields without requiring a Script label.
+        transcript_text = clean_unstructured_transcript(transcript_text)
 
-    return pt_text, transcript_text, warnings, False
+    if not transcript_text.strip():
+        warnings.append(
+            "SOURCE REVIEW REQUIRED: No readable teaching content found in "
+            "the Script/Transcript. No new questions generated for this lesson; "
+            "please review the source document."
+        )
+        return "", "", warnings, True
+
+    return "", transcript_text, warnings, False
