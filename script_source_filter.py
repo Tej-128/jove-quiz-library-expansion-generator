@@ -1,8 +1,7 @@
-"""Extract teaching narration from structured JoVE Script DOCX files.
+"""Isolate teaching narration from JoVE Script/Transcript Word documents.
 
-Numbered and unnumbered narration are equally valid. Only section boundaries,
-not Word list formatting, determine which paragraphs are educational source.
-Unstructured legacy transcripts are handled by the existing transcript reader.
+Word numbering is optional. Both structured scripts and clean, unstructured
+legacy transcripts are accepted. Administrative metadata is never quiz source.
 """
 
 from __future__ import annotations
@@ -16,33 +15,47 @@ from docx.oxml.text.paragraph import CT_P
 from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 
-# Keep a narrow heading match: ordinary narration mentioning a script must not
-# accidentally change the extraction state.
 _SCRIPT_HEADER = re.compile(
     r"^\s*(?:script(?:\s+(?:text|content))?|narration(?:\s+script)?|"
-    r"voice[\s-]?over\s+script|transcript)\s*(?::|：|$)",
+    r"voice[\s-]?over\s+script|transcript)\s*(?::|：|[-–—]|$)",
     flags=re.IGNORECASE,
 )
+# Within a structured Script section, stop when an administrative section
+# begins. References and pronunciation guides can also be Word-numbered.
 _ADMIN_SECTION = re.compile(
-    r"^\s*(?:references?\b|bibliography\b|sources?\s*(?:used|cited|list)?\s*:|"
-    r"metadata\b|pronunciation\s+guide\b|lesson\s+goals?\b|"
+    r"^\s*(?:references?\s*(?:used|cited)?\s*(?::|\(|$)|bibliography\b|"
+    r"sources?\s*(?:used|cited|list)?\s*:|metadata\b|"
+    r"pronunciation\s+guide\b|lesson\s+goals?\b|"
     r"learning\s+objectives?\b|keywords?\s*:|summary\s*:|"
     r"word\s+count\b|writer\s*:|author\s*:|chapter\s+title\s*:|"
     r"glossary\b|acknowledg(?:e)?ments?\b|credits\s*:)",
     flags=re.IGNORECASE,
 )
+# In a clean transcript without a Script heading, these fields are excluded.
+_PREAMBLE_FIELD = re.compile(
+    r"^\s*(?:writer|author|prepared\s+by|chapter\s+title|lesson\s+title|"
+    r"video\s+title|lesson\s+id|word\s+count|lesson)\s*[:：]",
+    flags=re.IGNORECASE,
+)
+_END_SECTION = re.compile(
+    r"^\s*(?:references?\s*(?:used|cited)?\s*(?::|\(|$)|bibliography\b|"
+    r"sources?\s*(?:used|cited|list)?\s*:|metadata\b|"
+    r"pronunciation\s+guide\b|glossary\b|keywords?\s*:|summary\s*:|"
+    r"acknowledg(?:e)?ments?\b|credits\s*:)",
+    flags=re.IGNORECASE,
+)
+_GOALS_HEADER = re.compile(r"^\s*(?:lesson\s+goals?|learning\s+objectives?)\s*[:：]?\s*$", re.IGNORECASE)
 _TYPED_NUMBER = re.compile(r"^\s*(?:\d{1,3}[.)]|\(\d{1,3}\))\s+(?=\S)")
 
 
 def _iter_paragraphs(parent):
-    """Visit DOCX paragraphs and table cells in document order."""
+    """Visit paragraphs and table cells in Word document order."""
     if isinstance(parent, _Document):
         element = parent.element.body
     elif isinstance(parent, _Cell):
         element = parent._tc
     else:
         raise TypeError("parent must be a Word document or table cell")
-
     for child in element.iterchildren():
         if isinstance(child, CT_P):
             yield Paragraph(child, parent)
@@ -53,39 +66,63 @@ def _iter_paragraphs(parent):
                     yield from _iter_paragraphs(cell)
 
 
+def clean_unstructured_transcript(text: str) -> str:
+    """Conservatively remove admin content from clean DOCX/TXT/CC transcripts.
+
+    A transcript with no admin headings is preserved except for optional typed
+    numbering. No numbered-list requirement is imposed.
+    """
+    teaching: list[str] = []
+    in_goals = False
+    for line in (text or "").splitlines():
+        item = " ".join(line.split()).strip()
+        if not item:
+            in_goals = False
+            continue
+        if _GOALS_HEADER.match(item):
+            in_goals = True
+            continue
+        if _END_SECTION.match(item):
+            break
+        if _PREAMBLE_FIELD.match(item) or _ADMIN_SECTION.match(item):
+            continue
+        if in_goals:
+            continue
+        cleaned = _TYPED_NUMBER.sub("", item).strip()
+        if cleaned:
+            teaching.append(cleaned)
+    return "\n".join(teaching)
+
+
 def extract_script_teaching_docx(path: str) -> tuple[str, bool, str]:
     """Return (teaching_text, has_script_section, error).
 
-    For a structured script, extract *every* nonempty teaching paragraph between
-    the Script heading and the next administrative section. Word auto-numbering,
-    typed numbering and completely unnumbered paragraphs are all accepted.
-    A truly empty Script section returns ('', True, ''). Documents without an
-    identifiable Script heading return ('', False, '') for legacy handling.
+    If an explicit Script/Narration/Transcript heading is present, return every
+    nonempty teaching paragraph in that section until an administrative heading.
+    Otherwise, preserve the old clean-transcript format while removing obvious
+    administrative fields. Both paths allow numbered or unnumbered narration.
     """
     try:
         doc = Document(path)
     except Exception as exc:
         return "", False, f"{type(exc).__name__}: {exc}"
 
-    inside_script = False
-    has_script_section = False
+    lines = [" ".join(p.text.split()).strip() for p in _iter_paragraphs(doc)]
     teaching: list[str] = []
-
-    for paragraph in _iter_paragraphs(doc):
-        text = " ".join(paragraph.text.split()).strip()
-        if not inside_script:
-            if _SCRIPT_HEADER.match(text):
-                inside_script = True
-                has_script_section = True
+    started = False
+    for line in lines:
+        if not started:
+            if _SCRIPT_HEADER.match(line):
+                started = True
+                teaching = []
             continue
-
-        # Stop on administrative headings even if Word applied list numbering
-        # to them. Never treat references/metadata as lesson narration.
-        if _ADMIN_SECTION.match(text):
+        if _ADMIN_SECTION.match(line):
             break
-        if text:
-            cleaned = _TYPED_NUMBER.sub("", text).strip()
+        if line:
+            cleaned = _TYPED_NUMBER.sub("", line).strip()
             if cleaned:
                 teaching.append(cleaned)
 
-    return "\n".join(teaching), has_script_section, ""
+    if started:
+        return "\n".join(teaching), True, ""
+    return clean_unstructured_transcript("\n".join(lines)), False, ""
