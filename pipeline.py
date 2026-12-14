@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from excel_export import build_lesson_workbook, save_workbook
 from existing_quiz_parser import ExistingQuizParseResult, parse_existing_quiz_docx
-from input_parser import LessonBundle, load_lesson_sources
+from input_parser import LessonBundle, load_teaching_sources
 from quiz_generator import GENERATOR_BUILD_VERSION, TOTAL_GENERATED, generate_additional_questions
 
 PIPELINE_VERSION = GENERATOR_BUILD_VERSION
@@ -52,26 +52,33 @@ def process_lesson(
         quiz_result = ExistingQuizParseResult()
 
     notify("Loading PageText and Transcript/CC source...", 15)
-    pt_text, transcript_text, source_warnings = load_lesson_sources(bundle)
-    if not pt_text.strip() and not transcript_text.strip():
+    pt_text, transcript_text, source_warnings, needs_source_review = load_teaching_sources(bundle)
+    if not needs_source_review and not pt_text.strip() and not transcript_text.strip():
         raise RuntimeError("Neither PageText nor Transcript/CC contains readable source text.")
 
     chapter_name = quiz_result.chapter_name or bundle.chapter_key or "Uploaded Chapter"
     lesson_title = quiz_result.video_title or (Path(bundle.quiz.name).stem if bundle.quiz else f"Lesson {bundle.lesson_id}")
 
-    notify(f"Generating {TOTAL_GENERATED} new questions for lesson {bundle.lesson_id}...", 35)
-    generated, generation_report = generate_additional_questions(
-        lesson_id=bundle.lesson_id,
-        lesson_title=lesson_title,
-        subject=subject.strip(),
-        pt_text=pt_text,
-        transcript_text=transcript_text,
-        existing_questions=quiz_result.questions,
-        api_key=api_key,
-        model=model,
-        enable_ai_accuracy_qa=enable_ai_accuracy_qa,
-        progress_callback=progress_callback,
-    )
+    if needs_source_review:
+        # Preserve any approved existing questions and produce a flagged Excel
+        # file instead of inventing 21 questions from references or metadata.
+        notify("No numbered teaching sentences; exporting a flagged lesson workbook...", 35)
+        generated = []
+        generation_report = {"warnings": [], "type_counts": {}}
+    else:
+        notify(f"Generating {TOTAL_GENERATED} new questions for lesson {bundle.lesson_id}...", 35)
+        generated, generation_report = generate_additional_questions(
+            lesson_id=bundle.lesson_id,
+            lesson_title=lesson_title,
+            subject=subject.strip(),
+            pt_text=pt_text,
+            transcript_text=transcript_text,
+            existing_questions=quiz_result.questions,
+            api_key=api_key,
+            model=model,
+            enable_ai_accuracy_qa=enable_ai_accuracy_qa,
+            progress_callback=progress_callback,
+        )
 
     warnings = []
     warnings.extend(bundle.warnings)
@@ -104,6 +111,7 @@ def process_lesson(
     save_workbook(wb, output_path)
 
     report = {
+        "status": "Source Review Required" if needs_source_review else "Completed",
         "pipeline_version": PIPELINE_VERSION,
         "lesson_id": bundle.lesson_id,
         "lesson_title": lesson_title,

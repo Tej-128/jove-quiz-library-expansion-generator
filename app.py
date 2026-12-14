@@ -175,9 +175,11 @@ def _run_lesson(
                 progress_callback=None,
             )
 
-            if int(report.get("generated_questions", -1)) != TOTAL_GENERATED:
+            source_review = report.get("status") == "Source Review Required"
+            expected = 0 if source_review else TOTAL_GENERATED
+            if int(report.get("generated_questions", -1)) != expected:
                 raise RuntimeError(
-                    f"Expected {TOTAL_GENERATED} generated questions, "
+                    f"Expected {expected} generated questions, "
                     f"got {report.get('generated_questions')}."
                 )
 
@@ -511,7 +513,8 @@ if st.button(
                                     "Attempts": result.get("attempt", 1),
                                     "Elapsed Seconds": result.get("elapsed", ""),
                                     "Output File": output_name,
-                                    "Status": "Completed",
+                                    "Warnings": " | ".join(report.get("warnings", [])),
+                                    "Status": report.get("status", "Completed"),
                                 }
                             )
 
