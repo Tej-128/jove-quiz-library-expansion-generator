@@ -62,7 +62,7 @@ def process_lesson(
     if needs_source_review:
         # Preserve any approved existing questions and produce a flagged Excel
         # file instead of inventing 21 questions from references or metadata.
-        notify("No teaching content found in Script section; exporting a flagged lesson workbook...", 35)
+        notify("No usable teaching content in Script/Transcript; exporting a flagged lesson workbook...", 35)
         generated = []
         generation_report = {"warnings": [], "type_counts": {}}
     else:
