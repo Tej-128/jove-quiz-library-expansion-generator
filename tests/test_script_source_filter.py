@@ -1,9 +1,9 @@
-"""Offline source-filter regression tests. No API keys or AI calls required."""
+"""Offline tests for both numbered and unnumbered JoVE source formats."""
 import tempfile
 import unittest
 from pathlib import Path
 from docx import Document
-from script_source_filter import extract_script_teaching_docx
+from script_source_filter import extract_script_teaching_docx, clean_unstructured_transcript
 
 
 class ScriptSourceFilterTest(unittest.TestCase):
@@ -19,7 +19,7 @@ class ScriptSourceFilterTest(unittest.TestCase):
     def extract(self, doc):
         return extract_script_teaching_docx(self.save(doc))
 
-    def test_structured_script_excludes_writer_references_metadata(self):
+    def test_word_numbered_script_excludes_admin(self):
         doc = Document()
         doc.add_paragraph('Writer: Example Author')
         doc.add_paragraph('Lesson goals:')
@@ -47,7 +47,7 @@ class ScriptSourceFilterTest(unittest.TestCase):
             'The first fact.\nThis teaching sentence is unnumbered.\nThe second fact.', True, ''
         ))
 
-    def test_completely_unnumbered_script(self):
+    def test_entirely_unnumbered_structured_script(self):
         doc = Document()
         doc.add_paragraph('Script: Linear Equations')
         doc.add_paragraph('A linear equation describes a relationship between variables.')
@@ -70,7 +70,7 @@ class ScriptSourceFilterTest(unittest.TestCase):
             'An exponent shows repeated multiplication.', True, ''
         ))
 
-    def test_plain_narration_header(self):
+    def test_plain_narration_heading(self):
         doc = Document()
         doc.add_paragraph('Narration:')
         doc.add_paragraph('The area of a rectangle is length times width.')
@@ -80,7 +80,7 @@ class ScriptSourceFilterTest(unittest.TestCase):
             'The area of a rectangle is length times width.', True, ''
         ))
 
-    def test_empty_script_is_flagged(self):
+    def test_empty_script_is_flagged_not_filled_from_references(self):
         doc = Document()
         doc.add_paragraph('Writer: Example Author')
         doc.add_paragraph('Script: Multiplication of Matrices')
@@ -89,10 +89,40 @@ class ScriptSourceFilterTest(unittest.TestCase):
         doc.add_paragraph('1. A reference')
         self.assertEqual(self.extract(doc), ('', True, ''))
 
-    def test_legacy_clean_transcript_keeps_fallback(self):
+    def test_clean_legacy_transcript_kept_without_heading(self):
         doc = Document()
         doc.add_paragraph('The cost of capital includes debt and equity.')
         doc.add_paragraph('Investors expect a return on their capital.')
+        self.assertEqual(self.extract(doc), (
+            'The cost of capital includes debt and equity.\n'
+            'Investors expect a return on their capital.', False, ''
+        ))
+
+    def test_legacy_transcript_admin_fields_filtered(self):
+        doc = Document()
+        doc.add_paragraph('Chapter Title: Cost of Capital')
+        doc.add_paragraph('Writer: Example Author')
+        doc.add_paragraph('The cost of capital is the return investors require.')
+        doc.add_paragraph('References used:')
+        doc.add_paragraph('Financial Management Textbook, 2015.')
+        self.assertEqual(self.extract(doc), (
+            'The cost of capital is the return investors require.', False, ''
+        ))
+
+    def test_unstructured_plain_text_no_metadata(self):
+        text = 'A geometric sequence has a common ratio.\nThe next term is found by multiplication.'
+        self.assertEqual(clean_unstructured_transcript(text), text)
+
+    def test_unstructured_plain_text_with_metadata(self):
+        text = 'Writer: Person\n1. A ratio compares two quantities.\nReferences used:\nMath textbook'
+        self.assertEqual(clean_unstructured_transcript(text), 'A ratio compares two quantities.')
+
+    def test_metadata_only_legacy_doc_is_empty(self):
+        doc = Document()
+        doc.add_paragraph('Writer: Example Author')
+        doc.add_paragraph('References used:')
+        doc.add_paragraph('Textbook')
+        doc.add_paragraph('Metadata')
         self.assertEqual(self.extract(doc), ('', False, ''))
 
 
