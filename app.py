@@ -20,7 +20,7 @@ import streamlit.components.v1 as components
 
 from input_parser import bundle_lessons, collect_uploaded_files
 from pipeline import PIPELINE_VERSION, process_lesson
-from quiz_generator import GENERATED_TYPES, PER_TYPE, TOTAL_GENERATED
+from quiz_generator import GENERATED_TYPES, PER_TYPE, TOTAL_GENERATED, PermanentLLMRequestError
 
 APP_BUILD = "v1.8.1_final_zip_only"
 EXPECTED_TOTAL_GENERATED = 21
@@ -199,6 +199,8 @@ def _run_lesson(
 
         except Exception as exc:
             last_exc = exc
+            if isinstance(exc, PermanentLLMRequestError):
+                break
             if attempt < max_attempts:
                 time.sleep(4 * attempt)
         finally:
@@ -212,7 +214,7 @@ def _run_lesson(
             if last_exc is not None
             else "Unknown lesson failure"
         ),
-        "attempt": max_attempts,
+        "attempt": attempt,
     }
 
 

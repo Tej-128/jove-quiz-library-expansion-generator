@@ -175,6 +175,10 @@ class LLMRequestError(RuntimeError):
     pass
 
 
+class PermanentLLMRequestError(LLMRequestError):
+    """Retrying the same request cannot fix credentials, access, or quota."""
+
+
 def _looks_like_unsupported_param_error(exc: Exception, param_name: str) -> bool:
     message = str(exc).lower()
     return param_name.lower() in message and (
@@ -212,17 +216,29 @@ def call_llm(system: str, user: str, api_key: str, model: str) -> str:
             response = client.chat.completions.create(**args, max_tokens=12000)
     except Exception as exc:
         elapsed = int(time.monotonic() - started)
-        raise LLMRequestError(
-            f"OpenAI request failed after {elapsed}s (timeout={LLM_TIMEOUT_SECONDS:.0f}s): {exc}"
-        ) from exc
-    return response.choices[0].message.content or ""
+        status = getattr(exc, "status_code", None)
+        code = getattr(exc, "code", None)
+        # Provider messages can contain a fragment of the API key.
+        detail = f"HTTP {status}" if status is not None else type(exc).__name__
+        if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_]{1,64}", code):
+            detail += f" ({code})"
+        error_type = LLMRequestError
+        if status in (401, 403, 404) or code == "insufficient_quota":
+            error_type = PermanentLLMRequestError
+        raise error_type(f"OpenAI request failed for {model} after {elapsed}s: {detail}") from exc
+    if not response.choices:
+        raise LLMRequestError("OpenAI returned no response choices.")
+    choice = response.choices[0]
+    if not choice.message.content or choice.finish_reason == "length":
+        raise LLMRequestError(f"OpenAI returned an incomplete response (finish_reason={choice.finish_reason}).")
+    return choice.message.content
 
 
 def parse_llm_json(raw: str) -> list[dict[str, Any]]:
     cleaned = re.sub(r"```(?:json)?", "", raw or "").strip().strip("`").strip()
     start, end = cleaned.find("["), cleaned.rfind("]")
     if start < 0 or end <= start:
-        raise ValueError(f"No JSON array found. First 300 chars: {cleaned[:300]}")
+        raise ValueError("Model response did not contain a JSON array.")
     data = json.loads(cleaned[start : end + 1])
     if not isinstance(data, list):
         raise ValueError("Model response is not a JSON array.")
@@ -844,11 +860,15 @@ def generate_additional_questions(
             try:
                 raw = call_llm(SYSTEM_PROMPT, prompt, api_key, model)
                 candidates = parse_llm_json(raw)
+            except PermanentLLMRequestError:
+                raise
             except Exception as exc:
                 generation_warnings.append(f"{phase_label} attempt {attempt} failed: {exc}")
                 continue
 
             wanted = {qtype for qtype, count in missing.items() if count > 0}
+            if not any(isinstance(q, dict) and str(q.get("question_type", "")).strip() in wanted for q in candidates):
+                generation_warnings.append("Model returned no candidates with a requested question type.")
             for raw_candidate in candidates:
                 qtype = str(raw_candidate.get("question_type", "")).strip() if isinstance(raw_candidate, dict) else ""
                 if qtype not in wanted:
@@ -886,6 +906,7 @@ def generate_additional_questions(
             raise RuntimeError(
                 f"Could not produce the required {TOTAL_GENERATED} structurally valid questions. Missing: "
                 + ", ".join(f"{qtype}={count}" for qtype, count in missing.items() if count)
+                + ". Last issue: " + generation_warnings[-1]
             )
         return current
 
